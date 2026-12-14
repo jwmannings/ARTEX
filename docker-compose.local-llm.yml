@@ -1,0 +1,46 @@
+# Optional overlay that links Dockerized ARTEX to the host's loopback-bound
+# local LLM server (radiance on 127.0.0.1:8088, per solon-harness harness.toml).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.local-llm.yml up -d
+#
+# How it works:
+#   1. radiance listens strictly on host 127.0.0.1:8088 (never exposed on LAN).
+#   2. local-llm-bridge runs with host networking (unprivileged nobody user,
+#      read-only rootfs, all capabilities dropped) and forwards ONLY the Docker
+#      bridge gateway (172.17.0.1:8088) to 127.0.0.1:8088.
+#   3. artex gets host.docker.internal:host-gateway, points its keyless
+#      OpenAI-compatible provider (ARTEX_LLM_PROVIDER=ollama) at
+#      http://host.docker.internal:8088/v1, and allowlists that exact host:port
+#      in ARTEX_LLM_PRIVATE_ENDPOINTS so ARTEX's SSRF guard permits it.
+#
+# Note: if you also enable docker-compose.egress.yml with EGRESS_FILTER_GATEWAY=1,
+# container -> host-local traffic is blocked on host INPUT except DNS; keep
+# EGRESS_FILTER_GATEWAY unset or allow tcp/8088 to the bridge gateway.
+services:
+  local-llm-bridge:
+    image: alpine/socat:1.8.0.1
+    network_mode: host
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    command:
+      - "TCP-LISTEN:${LOCAL_LLM_PORT:-8088},bind=${LOCAL_LLM_BRIDGE_BIND:-172.17.0.1},reuseaddr,fork"
+      - "TCP:127.0.0.1:${LOCAL_LLM_PORT:-8088}"
+    restart: unless-stopped
+
+  artex:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      local-llm-bridge:
+        condition: service_started
+    environment:
+      # Keyless OpenAI-compatible Chat Completions endpoint (/v1/chat/completions)
+      # per agent/provider.go (FormatOllama sends a placeholder Bearer token and
+      # never leaks OPENAI_API_KEY).
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-ollama}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-qwen3.8-flash-next-uncensored-orca-radiance}
+      ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-http://host.docker.internal:8088/v1}
+      ARTEX_LLM_PRIVATE_ENDPOINTS: ${ARTEX_LLM_PRIVATE_ENDPOINTS:-host.docker.internal:8088,127.0.0.1:8088}
