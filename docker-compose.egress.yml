@@ -27,6 +27,11 @@ services:
       EGRESS_MODE: ${EGRESS_MODE:-}
       ARTEX_SUBNET: 172.31.250.0/24
       ARTEX_GATEWAY: 172.31.250.1
+      # Optional IPv6 subnet for ip6tables DROP rules when IPv6 is enabled on the network.
+      ARTEX_SUBNET6: ${ARTEX_SUBNET6:-}
+      # Set EGRESS_FILTER_GATEWAY=1 in .env to also block non-DNS container -> host traffic
+      # on the host INPUT chain (closes the host-proxy / host-service bypass).
+      EGRESS_FILTER_GATEWAY: ${EGRESS_FILTER_GATEWAY:-}
       UPSTREAM_DNS: ${EGRESS_UPSTREAM_DNS:-}
     volumes:
       - ./egress-guard/lists:/etc/egress-guard:ro

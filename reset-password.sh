@@ -26,6 +26,7 @@
 #
 # Security: new password via env var + psql \getenv (never in argv), auto-escaped
 # with :'var' (anti-SQL-injection); DB password via PGPASSWORD, also not in argv.
+# .env is parsed literally without shell evaluation (never sourced).
 # =============================================================================
 set -euo pipefail
 
@@ -46,6 +47,47 @@ die() { echo "error: $*" >&2; exit 1; }
 info() { echo "· $*" >&2; }
 
 usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+# Safely read a single key from a Docker Compose .env file without sourcing or
+# evaluating shell expansions ($(...), backticks, $VAR). Strips optional leading
+# `export `, matching outer single/double quotes, unquoted inline `#` comments,
+# and decodes Compose's `$$` literal-dollar escape.
+read_dotenv_var() {
+  local file="$1" key="$2" line raw val=""
+  [[ -f "$file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    [[ "$line" == "$key="* ]] || continue
+    raw="${line#*=}"
+    if [[ "$raw" == \"*\" ]]; then
+      val="${raw#\"}"
+      val="${val%\"}"
+    elif [[ "$raw" == \'*\' ]]; then
+      val="${raw#\'}"
+      val="${val%\'}"
+    else
+      val="${raw%%[[:space:]]#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+    fi
+    val="${val//\$\$/\$}"
+  done < "$file"
+  printf '%s' "$val"
+}
+
+redact_dsn() {
+  local d="$1"
+  if [[ "$d" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://[^/@:]+):[^/@]+(@.*)$ ]]; then
+    printf '%s:***%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    printf '%s' "$d" | sed -E "s/(password[[:space:]]*=[[:space:]]*)([^[:space:]']+|'[^']*')/\1***/gi"
+  fi
+}
 
 # ---- Argument parsing -------------------------------------------------------
 while [[ $# -gt 0 ]]; do
@@ -139,6 +181,8 @@ fi
 # characters like the server: UTF-8 bytes minus continuation bytes, whatever the locale.
 NEWPASS_CHARS=$(printf '%s' "$NEWPASS" | LC_ALL=C tr -d '\200-\277' | wc -c)
 (( NEWPASS_CHARS >= 12 )) || die "password must be at least 12 characters"
+NEWPASS_BYTES=$(printf '%s' "$NEWPASS" | LC_ALL=C wc -c)
+(( NEWPASS_BYTES <= 72 )) || die "password must be at most 72 UTF-8 bytes (bcrypt limit)"
 
 # Hand the password to psql via environment variable (read with \getenv, never in argv/ps)
 export ARTEX_RESET_NEWPASS="$NEWPASS"
@@ -210,7 +254,7 @@ if [[ "$MODE" == "local" ]]; then
   declare -a PSQL_ARGS=()
   if [[ -n "$DSN" ]]; then
     PSQL_ARGS=("$DSN")
-    target="$DSN"
+    target="$(redact_dsn "$DSN")"
   else
     [[ -n "$USER"   ]] || die "missing database user (-U) or a valid config.json/DSN"
     [[ -n "$DBNAME" ]] || die "missing database name (-d) or a valid config.json/DSN"
@@ -264,14 +308,20 @@ else
     detect_compose || die "--exec compose was specified, but neither 'docker compose' nor standalone 'docker-compose' v2 was detected"
   fi
 
-  # psql credentials inside the container: command line first, then POSTGRES_* from .env, then compose defaults (artex)
+  # psql credentials inside the container: command line first, then POSTGRES_* from .env
+  # (parsed literally, never sourced), then host env, then compose defaults (artex).
+  ENV_PG_USER=""
+  ENV_PG_DB=""
+  ENV_PG_PASS=""
   if [[ -f .env ]]; then
-    # shellcheck disable=SC1091
-    set -a; . ./.env; set +a
+    ENV_PG_USER="$(read_dotenv_var .env POSTGRES_USER || true)"
+    ENV_PG_DB="$(read_dotenv_var .env POSTGRES_DB || true)"
+    ENV_PG_PASS="$(read_dotenv_var .env POSTGRES_PASSWORD || true)"
   fi
-  DUSER="${USER:-${POSTGRES_USER:-artex}}"
-  DNAME="${DBNAME:-${POSTGRES_DB:-artex}}"
+  DUSER="${USER:-${ENV_PG_USER:-${POSTGRES_USER:-artex}}}"
+  DNAME="${DBNAME:-${ENV_PG_DB:-${POSTGRES_DB:-artex}}}"
   [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"
+  [[ -z "${PGPASSWORD:-}" && -n "$ENV_PG_PASS" ]] && export PGPASSWORD="$ENV_PG_PASS"
   [[ -z "${PGPASSWORD:-}" && -n "${POSTGRES_PASSWORD:-}" ]] && export PGPASSWORD="$POSTGRES_PASSWORD"
 
   info "target: psql -U $DUSER -d $DNAME inside container $CONTAINER (exec=$EXEC_KIND)"

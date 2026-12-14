@@ -1,5 +1,29 @@
 const $ = (id) => document.getElementById(id);
 
+function isLoopbackHost(hostname) {
+  const h = (hostname || "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function validateServerUrl(raw) {
+  const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return { ok: true, url: "", origin: "", loopback: true };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_) {
+    return { ok: false, error: "Invalid ARTEX URL." };
+  }
+  const loopback = isLoopbackHost(parsed.hostname);
+  if (parsed.protocol === "https:" || (parsed.protocol === "http:" && loopback)) {
+    return { ok: true, url: trimmed, origin: parsed.origin, loopback };
+  }
+  return {
+    ok: false,
+    error: "Remote ARTEX URL must use https:// (plain http:// is only allowed for localhost/127.0.0.1/[::1]).",
+  };
+}
+
 async function refreshState() {
   const st = await chrome.runtime.sendMessage({ type: "getState" });
   const lines = [];
@@ -13,8 +37,22 @@ async function refreshState() {
 }
 
 $("save").addEventListener("click", async () => {
+  const rawUrl = $("serverUrl").value.trim();
+  const checked = validateServerUrl(rawUrl);
+  if (!checked.ok) {
+    $("error").textContent = checked.error;
+    return;
+  }
+  if (checked.origin && !checked.loopback && chrome.permissions?.request) {
+    const granted = await chrome.permissions.request({ origins: [`${checked.origin}/*`] });
+    if (!granted) {
+      $("error").textContent = `Host permission denied for ${checked.origin}.`;
+      return;
+    }
+  }
+  $("error").textContent = "";
   await chrome.storage.local.set({
-    serverUrl: $("serverUrl").value.trim(),
+    serverUrl: checked.url,
     token: $("token").value.trim(),
   });
   $("save").textContent = "Saved ✓";

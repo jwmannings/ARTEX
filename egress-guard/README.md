@@ -15,9 +15,16 @@ edits the host firewall, so read this before enabling it.
    have their resolved IPs added to the `artex_allow` ipset (they expire 6 h after
    the last query).
 3. In the `DOCKER-USER` chain, new outbound connections from the ARTEX network are
-   allowed only if the destination is in `artex_allow` or in `lists/scope-cidrs.txt`.
-   Everything else is logged (`ARTEX-EGRESS-*` in the kernel log) and, in
-   `enforce`, rejected.
+   checked in order:
+   - Cloud metadata / link-local ranges (`169.254.0.0/16`, `100.100.100.200/32`,
+     `168.63.129.16/32`) are always blocked.
+   - Explicit operator CIDRs in `lists/scope-cidrs.txt` (`artex_scope`) are allowed.
+   - Non-public / private / CGNAT / loopback ranges (`artex_deny_priv`) are blocked
+     before `artex_allow` so DNS rebinding on an allowed domain cannot reach host
+     LAN, RFC1918, Tailscale/CGNAT, or loopback destinations.
+   - DNS-resolved public IPs in `artex_allow` are allowed.
+   - Everything else is logged (`ARTEX-EGRESS-*` in the kernel log) and, in
+     `enforce`, rejected.
 
 ## Modes (`EGRESS_MODE` in `.env`)
 | Mode | Effect |
@@ -73,9 +80,10 @@ docker compose -f docker-compose.yml -f docker-compose.egress.yml restart egress
 - **Not live.** The guard reads the lists at startup. Re-run the export and
   restart the guard after approving or revoking scope, and when a task starts or
   finishes; the restart also flushes the IPs allowed for a revoked domain.
-- **IPv4 only.** IPv6 scope entries are reported and skipped (see Known gaps). A
-  domain is allowed for whatever it resolves to, including a private address the
-  proxy would refuse.
+- **IPv4 only.** IPv6 scope entries are reported and skipped (see Known gaps).
+  DNS-resolved domains in `artex_allow` are restricted to public IPs (`artex_deny_priv`
+  and `artex_deny_meta` block DNS rebinding to private/metadata ranges). Explicit
+  private CIDRs in `scope-cidrs.txt` remain allowed (except cloud metadata/link-local).
 - The script runs `docker compose exec -T artex /app/artex -export-egress-guard-scope`.
   Pass another command after `--` for a different compose invocation or a
   binary outside the container (with `ARTEX_PG_DSN` set). The command opens the
@@ -86,14 +94,16 @@ docker compose -f docker-compose.yml -f docker-compose.egress.yml restart egress
 - **IPv6 is not filtered.** The allowlist is IPv4-only (ipset `hash:ip`/`hash:net`).
   Keep the ARTEX network IPv4-only (do not set `enable_ipv6` on it) — then the
   container has no IPv6 address and the gap is latent. If you do enable IPv6, set
-  `ARTEX_SUBNET6` so `enforce` installs an `ip6tables` deny for it; the guard logs
-  a warning when IPv6 is left unfiltered.
-- **Traffic to the host/gateway bypasses the filter.** Container→gateway traffic
-  goes through the host `INPUT` chain, not `DOCKER-USER` (`FORWARD`), so a proxy
-  bound on the gateway IP is reachable. Don't run a forward proxy on the gateway,
-  or set `EGRESS_FILTER_GATEWAY=1` to have `enforce` add an `INPUT` rule that drops
-  everything from the subnet to the gateway except DNS (off by default — it edits
-  the host `INPUT` chain).
+  `ARTEX_SUBNET6` in `.env` (forwarded by `docker-compose.egress.yml`) so `enforce`
+  installs an `ip6tables` deny for it; the guard logs a warning when IPv6 is left
+  unfiltered.
+- **Traffic to host-local addresses bypasses `DOCKER-USER` unless `EGRESS_FILTER_GATEWAY=1`.**
+  Container→host traffic (to the bridge gateway or any other host IP) goes through
+  the host `INPUT` chain, not `DOCKER-USER` (`FORWARD`). Set `EGRESS_FILTER_GATEWAY=1`
+  in `.env` (forwarded by `docker-compose.egress.yml`) to have `enforce` install an
+  `INPUT` rule matching `-m addrtype --dst-type LOCAL` that rejects all container→host
+  traffic except DNS to `172.31.250.1:53` (off by default because it edits the host
+  `INPUT` chain).
 - Exfiltration through an allowed destination (a GitHub gist, OAST servers, an
   in-scope host the attacker controls).
 - Data hidden in DNS queries (slow; visible in `logs/dnsmasq.log`).

@@ -4,9 +4,9 @@
 #   ARTEX_SUBNET          the ARTEX docker network (must match docker-compose.yml)
 #   ARTEX_GATEWAY         bridge gateway IP; dnsmasq listens here
 #   ARTEX_SUBNET6         optional IPv6 subnet; when set, enforce also drops its egress
-#   EGRESS_FILTER_GATEWAY 1 = in enforce, also drop non-DNS traffic from the subnet to the
-#                         host/gateway (closes the host-proxy bypass). Off by default because
-#                         it edits the host INPUT chain. See README "Known gaps".
+#   EGRESS_FILTER_GATEWAY 1 = in enforce, also drop non-DNS traffic from the subnet to ANY
+#                         host-local IP on INPUT (closes the host-proxy / host-service bypass).
+#                         Off by default because it edits the host INPUT chain. See README.
 #   UPSTREAM_DNS          comma-separated upstream resolvers; empty = host /etc/resolv.conf
 #   IPSET_TIMEOUT         seconds a resolved IP stays allowed after its last lookup (default 21600)
 #
@@ -34,6 +34,34 @@ command -v ip6tables-nft >/dev/null 2>&1 && IP6T=ip6tables-nft
 
 BOOT_CMT="artex-egress-bootstrap-deny"
 V6_CMT="artex-egress-v6-deny"
+
+# Cloud instance metadata and link-local ranges: unconditionally blocked, even if
+# an operator added a broad CIDR to scope-cidrs.txt.
+META_CIDRS=(
+  169.254.0.0/16
+  100.100.100.200/32
+  168.63.129.16/32
+)
+
+# Non-public / private / management ranges blocked ahead of DNS-populated
+# artex_allow so DNS rebinding on an allowed domain cannot pivot into host LAN,
+# RFC1918, CGNAT/Tailscale, loopback, or cloud metadata. Operator-explicit CIDRs
+# in scope-cidrs.txt (artex_scope) are evaluated before this set (after META_CIDRS)
+# so authorized internal-network assessments still work.
+PRIVATE_CIDRS=(
+  0.0.0.0/8
+  10.0.0.0/8
+  100.64.0.0/10
+  127.0.0.0/8
+  169.254.0.0/16
+  168.63.129.16/32
+  172.16.0.0/12
+  192.0.0.0/24
+  192.168.0.0/16
+  198.18.0.0/15
+  224.0.0.0/4
+  240.0.0.0/4
+)
 
 log() { echo "[egress-guard] $*"; }
 
@@ -94,13 +122,18 @@ cleanup_rules() {
   # Leave any bootstrap deny untouched here: cleanup runs on stop (on_term), where removing it
   # is correct, and on startup before setup, where re-adding happens in bootstrap_deny.
   remove_bootstrap_deny
-  # filter table: detach and delete our chain
+  # filter table: detach and delete our chains
   while $IPT -C DOCKER-USER -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS 2>/dev/null; do
     $IPT -D DOCKER-USER -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS
   done
   $IPT -F ARTEX-EGRESS 2>/dev/null || true
   $IPT -X ARTEX-EGRESS 2>/dev/null || true
-  # optional host INPUT filter for the gateway
+  $IPT -F ARTEX-EGRESS-DENY 2>/dev/null || true
+  $IPT -X ARTEX-EGRESS-DENY 2>/dev/null || true
+  # optional host INPUT filter for local host addresses (and legacy -d "$GW" jump)
+  while $IPT -C INPUT -s "$SUBNET" -m addrtype --dst-type LOCAL -j ARTEX-EGRESS-HOST 2>/dev/null; do
+    $IPT -D INPUT -s "$SUBNET" -m addrtype --dst-type LOCAL -j ARTEX-EGRESS-HOST
+  done
   while $IPT -C INPUT -s "$SUBNET" -d "$GW" -j ARTEX-EGRESS-HOST 2>/dev/null; do
     $IPT -D INPUT -s "$SUBNET" -d "$GW" -j ARTEX-EGRESS-HOST
   done
@@ -112,10 +145,13 @@ cleanup_rules() {
   done
   $IPT -t nat -F ARTEX-DNS 2>/dev/null || true
   $IPT -t nat -X ARTEX-DNS 2>/dev/null || true
-  # persistent IPv6 deny rule installed in apply_rules
+  # persistent IPv6 deny rules installed in apply_rules
   if [ -n "$SUBNET6" ] && command -v "$IP6T" >/dev/null 2>&1; then
     while $IP6T -C DOCKER-USER -s "$SUBNET6" -m comment --comment "$V6_CMT" -j DROP 2>/dev/null; do
       $IP6T -D DOCKER-USER -s "$SUBNET6" -m comment --comment "$V6_CMT" -j DROP
+    done
+    while $IP6T -C INPUT -s "$SUBNET6" -m addrtype --dst-type LOCAL -m comment --comment "$V6_CMT" -j DROP 2>/dev/null; do
+      $IP6T -D INPUT -s "$SUBNET6" -m addrtype --dst-type LOCAL -m comment --comment "$V6_CMT" -j DROP
     done
   fi
 }
@@ -126,6 +162,13 @@ apply_rules() {
                             # lists must not stay reachable until the ipset timeout expires.
   ipset create artex_scope hash:net -exist
   ipset flush artex_scope
+  ipset create artex_deny_meta hash:net -exist
+  ipset flush artex_deny_meta
+  ipset create artex_deny_priv hash:net -exist
+  ipset flush artex_deny_priv
+  local cidr
+  for cidr in "${META_CIDRS[@]}"; do ipset add artex_deny_meta "$cidr" -exist; done
+  for cidr in "${PRIVATE_CIDRS[@]}"; do ipset add artex_deny_priv "$cidr" -exist; done
   local n=0
   while read -r cidr; do ipset add artex_scope "$cidr" -exist && n=$((n+1)); done < <(read_list "$LISTS/scope-cidrs.txt")
   log "scope CIDRs loaded: $n"
@@ -140,29 +183,43 @@ apply_rules() {
   $IPT -t nat -A ARTEX-DNS -p tcp --dport 53 -j DNAT --to-destination "$GW:53"
   $IPT -t nat -I PREROUTING 1 -s "$SUBNET" -j ARTEX-DNS
 
+  $IPT -N ARTEX-EGRESS-DENY
+  $IPT -A ARTEX-EGRESS-DENY -m limit --limit 30/min --limit-burst 60 -j LOG --log-prefix "ARTEX-EGRESS-$MODE " --log-level 4
+  if [ "$MODE" = enforce ]; then
+    $IPT -A ARTEX-EGRESS-DENY -p tcp -j REJECT --reject-with tcp-reset
+    $IPT -A ARTEX-EGRESS-DENY -j REJECT --reject-with icmp-port-unreachable
+  else
+    $IPT -A ARTEX-EGRESS-DENY -j RETURN
+  fi
+
   $IPT -N ARTEX-EGRESS
   $IPT -A ARTEX-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  $IPT -A ARTEX-EGRESS -m set --match-set artex_allow dst -j RETURN
+  # Block cloud metadata / link-local unconditionally before any allow set.
+  $IPT -A ARTEX-EGRESS -m set --match-set artex_deny_meta dst -j ARTEX-EGRESS-DENY
+  # Explicit operator CIDR allowlist (allows intentional internal-network CIDRs in scope-cidrs.txt).
   $IPT -A ARTEX-EGRESS -m set --match-set artex_scope dst -j RETURN
-  $IPT -A ARTEX-EGRESS -m limit --limit 30/min --limit-burst 60 -j LOG --log-prefix "ARTEX-EGRESS-$MODE " --log-level 4
-  if [ "$MODE" = enforce ]; then
-    $IPT -A ARTEX-EGRESS -p tcp -j REJECT --reject-with tcp-reset
-    $IPT -A ARTEX-EGRESS -j REJECT --reject-with icmp-port-unreachable
-  else
-    $IPT -A ARTEX-EGRESS -j RETURN
-  fi
+  # Block DNS rebinding from artex_allow into private, loopback, CGNAT/Tailscale, or reserved IPs.
+  $IPT -A ARTEX-EGRESS -m set --match-set artex_deny_priv dst -j ARTEX-EGRESS-DENY
+  $IPT -A ARTEX-EGRESS -m set --match-set artex_allow dst -j RETURN
+  $IPT -A ARTEX-EGRESS -j ARTEX-EGRESS-DENY
   $IPT -I DOCKER-USER 1 -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS
 
-  # Optional: close the host-proxy bypass. Traffic from the container to the host/gateway goes
-  # through the host INPUT chain, not DOCKER-USER (FORWARD), so a proxy bound on the gateway is
-  # otherwise reachable. Off by default because it edits the host INPUT chain.
+  # Optional: close the host-proxy / host-service bypass. Traffic from the container to ANY
+  # host-local IP (bridge gateway, LAN NIC, Tailscale, docker0, etc.) enters the host INPUT
+  # chain rather than DOCKER-USER (FORWARD). Match all LOCAL destinations and allow only
+  # DNS to $GW:53. Off by default because it edits the host INPUT chain.
   if [ "$MODE" = enforce ] && [ "$FILTER_GW" = 1 ]; then
     $IPT -N ARTEX-EGRESS-HOST 2>/dev/null || $IPT -F ARTEX-EGRESS-HOST
-    $IPT -A ARTEX-EGRESS-HOST -p udp --dport 53 -j RETURN
-    $IPT -A ARTEX-EGRESS-HOST -p tcp --dport 53 -j RETURN
+    $IPT -A ARTEX-EGRESS-HOST -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    $IPT -A ARTEX-EGRESS-HOST -d "$GW" -p udp --dport 53 -j RETURN
+    $IPT -A ARTEX-EGRESS-HOST -d "$GW" -p tcp --dport 53 -j RETURN
+    $IPT -A ARTEX-EGRESS-HOST -p tcp -j REJECT --reject-with tcp-reset
     $IPT -A ARTEX-EGRESS-HOST -j REJECT --reject-with icmp-port-unreachable
-    $IPT -I INPUT 1 -s "$SUBNET" -d "$GW" -j ARTEX-EGRESS-HOST
-    log "gateway filter on: only DNS to $GW allowed from the subnet"
+    $IPT -I INPUT 1 -s "$SUBNET" -m addrtype --dst-type LOCAL -j ARTEX-EGRESS-HOST
+    log "gateway filter on: only DNS to $GW:53 allowed from $SUBNET to host-local addresses"
+    if [ -n "$SUBNET6" ] && command -v "$IP6T" >/dev/null 2>&1; then
+      $IP6T -I INPUT 1 -s "$SUBNET6" -m addrtype --dst-type LOCAL -m comment --comment "$V6_CMT" -j DROP
+    fi
   fi
 
   if [ "$MODE" = enforce ] && [ -n "$SUBNET6" ] && command -v "$IP6T" >/dev/null 2>&1; then
