@@ -1,0 +1,13 @@
+# Compatibility overlay for Snap Docker on Linux kernels where Snap's confined
+# AppArmor transition rejects `security_opt: ["no-new-privileges:true"]` at
+# container execve with "operation not permitted".
+#
+# Usage (combine with docker-compose.yml or docker-compose.ghcr.yml):
+#   docker compose -f docker-compose.ghcr.yml -f docker-compose.local-llm.yml -f docker-compose.snap-docker.yml up -d
+#
+# Do NOT use this overlay on standard (non-Snap) Docker Engine installations.
+services:
+  artex:
+    security_opt: !reset []
+  artex-runner:
+    security_opt: !reset []
